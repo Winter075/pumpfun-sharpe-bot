@@ -27,6 +27,8 @@ interface Settings {
   minBuyers: number;
   /** Maximum share of the flow contributed by one wallet (bps). */
   maxWalletShareBps: number;
+  /** Recent sells may not exceed this share of recent buys (bps). */
+  maxSellBps: number;
   /** Exit bands around cost, in basis points. */
   takeBps: number;
   stopBps: number;
@@ -48,12 +50,13 @@ const S: Settings = {
   maxAge: 900,
   window: 18,
   minFlow: 300_000_000n,
-  minBuyers: 2,
-  maxWalletShareBps: 7000,
-  takeBps: 550,
-  stopBps: 350,
-  trailBps: 450,
-  maxHold: 90,
+  minBuyers: 3,
+  maxWalletShareBps: 8000,
+  maxSellBps: 4000,
+  takeBps: 700,
+  stopBps: 400,
+  trailBps: 500,
+  maxHold: 110,
   buySlip: 1500,
   coinTarget: 24,
   paceSecs: 21_600,
@@ -65,6 +68,17 @@ interface Tick {
   sol: bigint;
   user: string;
   price: number;
+}
+
+interface Flow {
+  net: bigint;
+  buys: bigint;
+  sells: bigint;
+  buyers: number;
+  top: bigint;
+  start: number;
+  last: number;
+  high: number;
 }
 
 interface Coin {
@@ -88,23 +102,35 @@ function closeValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
   return gross - (gross * CURVE_FEE_BPS) / 10_000n;
 }
 
-function netFlow(ticks: Tick[], now: number, window: number): { flow: bigint; buyers: number; top: bigint } {
+function netFlow(ticks: Tick[], now: number, window: number): Flow {
   const from = now - window;
-  let flow = 0n;
+  let net = 0n;
+  let buys = 0n;
+  let sells = 0n;
+  let start = 0;
+  let last = 0;
+  let high = 0;
   const users = new Set<string>();
   const byUser = new Map<string, bigint>();
   for (let i = ticks.length - 1; i >= 0; i--) {
     const t = ticks[i]!;
     if (t.slot <= from) break;
+    if (start === 0) start = t.price;
     if (t.buy) {
-      flow += t.sol;
+      net += t.sol;
+      buys += t.sol;
       users.add(t.user);
       byUser.set(t.user, (byUser.get(t.user) ?? 0n) + t.sol);
-    } else flow -= t.sol;
+    } else {
+      net -= t.sol;
+      sells += t.sol;
+    }
+    if (t.price > high) high = t.price;
+    last = t.price;
   }
   let top = 0n;
   for (const v of byUser.values()) if (v > top) top = v;
-  return { flow, buyers: users.size, top };
+  return { net, buys, sells, buyers: users.size, top, start, last, high };
 }
 
 export function createStrategy(): Bot {
@@ -131,7 +157,11 @@ export function createStrategy(): Bot {
     return false;
   };
 
+  const why: Record<string, number> = {};
+  const bump = (key: string): void => { why[key] = (why[key] ?? 0) + 1; };
+
   return {
+    onDone(): void {},
     onBatch(state: BotState, batch: Batch): OrderInput[] {
       const orders: OrderInput[] = [];
       const cap = state.hello.caps.max_orders_per_batch;
@@ -168,7 +198,7 @@ export function createStrategy(): Bot {
             buy: e.is_buy,
             sol: BigInt(e.sol_amount),
             user: e.user,
-            price: Number(e.virtual_quote_reserves) / Number(Math.max(1n, BigInt(e.virtual_token_reserves))),
+            price: Number(e.virtual_quote_reserves) / Number(BigInt(e.virtual_token_reserves) || 1n),
           });
           touched.add(e.mint);
           while (c.ticks.length > 0 && c.ticks[0]!.slot <= state.slot - S.window - 10) c.ticks.shift();
@@ -208,13 +238,12 @@ export function createStrategy(): Bot {
           if (h.peak * 10_000n >= h.cost * BigInt(10_000 + S.takeBps / 2) && value * 10_000n <= h.peak * BigInt(10_000 - S.trailBps)) exit = true;
         }
         if (state.slot - h.opened >= S.maxHold) exit = true;
-        const c = coins.get(mint);
-        if (!h.probe && c !== undefined && netFlow(c.ticks, state.slot, S.window).flow < -S.minFlow) exit = true;
+        const tape = coins.get(mint);
+        if (!h.probe && tape !== undefined && netFlow(tape.ticks, state.slot, S.window).net < -S.minFlow) exit = true;
         if (!exit) continue;
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
         pendingSell.add(mint);
-        const c = coins.get(mint);
-        if (c !== undefined) c.cooldownUntil = state.slot + 20;
+        if (tape !== undefined) tape.cooldownUntil = state.slot + 20;
       }
 
       let free = state.freeCashLamports() - tx * BigInt(orders.length);
@@ -226,16 +255,20 @@ export function createStrategy(): Bot {
         const c = coins.get(mint)!;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete || c.done) continue;
-        if (state.positions.has(mint) || held.has(mint) || busy(state, mint)) continue;
-        if (state.slot < c.cooldownUntil) continue;
-        if (c.created === null) continue;
+        if (state.positions.has(mint) || held.has(mint) || busy(state, mint)) { bump('busy'); continue; }
+        if (state.slot < c.cooldownUntil) { bump('cooldown'); continue; }
+        if (c.created === null) { bump('nocreate'); continue; }
         const age = state.slot - c.created;
-        if (age < S.minAge || age > S.maxAge) continue;
+        if (age < S.minAge || age > S.maxAge) { bump('age'); continue; }
         const rq = marks.get(mint)?.rq ?? curve.real_quote_reserves;
-        if (rq < S.minReal || rq > S.maxReal) continue;
+        if (rq < S.minReal || rq > S.maxReal) { bump('reserve'); continue; }
         const f = netFlow(c.ticks, state.slot, S.window);
-        if (f.flow < S.minFlow || f.buyers < S.minBuyers) continue;
-        if (f.top * 10_000n > f.flow * BigInt(S.maxWalletShareBps) && f.flow > 0n) continue;
+        if (f.net < S.minFlow || f.buyers < S.minBuyers) { bump('flow'); continue; }
+        if (f.buys > 0n && f.sells * 10_000n > f.buys * BigInt(S.maxSellBps)) { bump('sells'); continue; }
+        if (f.top * 10_000n > f.buys * BigInt(S.maxWalletShareBps)) { bump('whale'); continue; }
+        if (f.start <= 0 || f.high <= 0) { bump('noprice'); continue; }
+        const rise = f.last / f.start;
+        if (rise < 1.03 || rise > 1.8 || f.last < f.high * 0.9) { bump('rise'); continue; }
         const maxBuy = state.maxBuyLamports(mint);
         let amount = S.stake < maxBuy ? S.stake : maxBuy;
         if (amount < 10_000_000n) continue; // guardrail: round trips of at least 0.01 SOL
